@@ -14,18 +14,11 @@ load_dotenv()
 DATABASE_URL = os.environ["DATABASE_URL"]
 SCRAPE_RETRY_COUNT = 3
 SCRAPE_RETRY_DELAY_SECONDS = 2
-# How many consecutive missing episodes to tolerate before ending a season
-# (handles combined/skipped episodes like s01e06+07 → no s01e07)
 MAX_CONSECUTIVE_MISSING = 3
 
-# Thread-safe in-memory caches — avoids repeated TVMaze API calls for the same series
-# across the 8 concurrent workers processing episodes of the same show.
 _series_cache: dict = {}
 _episode_map_cache: dict = {}
 _cache_lock = threading.Lock()
-
-
-# ─── Database ────────────────────────────────────────────────────────────────
 
 def get_db_connection():
     conn = psycopg2.connect(DATABASE_URL)
@@ -42,9 +35,6 @@ def get_or_create_source_type(cursor, name: str | None):
         return row[0]
     cursor.execute("INSERT INTO source_types (name) VALUES (%s) RETURNING id", (name,))
     return cursor.fetchone()[0]
-
-
-# ─── URL / slug helpers ───────────────────────────────────────────────────────
 
 def parse_episode_url(url):
     path = urlparse(url).path
@@ -75,9 +65,6 @@ def strip_html(html: str):
     if not html:
         return None
     return re.sub(r"<[^>]+>", "", html)
-
-
-# ─── TVMaze API ───────────────────────────────────────────────────────────────
 
 def search_show(name: str, year: int = None):
     url = f"https://api.tvmaze.com/search/shows?q={name}"
@@ -152,9 +139,6 @@ def get_tvmaze_episodes(tvmaze_id: int) -> list:
         _episode_map_cache[tvmaze_id] = ep_map
     return ep_map
 
-
-# ─── Scraper ──────────────────────────────────────────────────────────────────
-
 def scrape_episode_urls(episode_url):
     print(f"Scraping {episode_url}")
 
@@ -227,15 +211,11 @@ def scrape_episode_urls(episode_url):
     print(f"Giving up after {SCRAPE_RETRY_COUNT} attempts: {episode_url}")
     return []
 
-
-# ─── DB insert ────────────────────────────────────────────────────────────────
-
 def insert_episode_data(ep_url, series_data=None, episodes_data=None):
     conn, cursor = get_db_connection()
     try:
         series_name, episode_name, season_number, episode_number, series_slug = parse_episode_url(ep_url)
 
-        # Use pre-fetched data if provided (avoids redundant API calls across threads)
         if series_data is None:
             series_data = get_series_data(series_name, series_slug)
         if episodes_data is None:
@@ -248,14 +228,12 @@ def insert_episode_data(ep_url, series_data=None, episodes_data=None):
 
         sd = series_data or {}
 
-        # --- Series: insert or update with fresh TVMaze data ---
         cursor.execute("""
             INSERT INTO Series(name, image_url, description, slug, imdb_rating)
             VALUES (%s, %s, %s, %s, %s)
             ON CONFLICT DO NOTHING
         """, (series_name, sd.get("image_url"), sd.get("description"), series_slug, sd.get("imdb_rating")))
 
-        # Update fields that may have been missing on first insert
         if sd.get("imdb_rating") is not None or sd.get("image_url") or sd.get("description"):
             cursor.execute("""
                 UPDATE Series SET
@@ -268,7 +246,6 @@ def insert_episode_data(ep_url, series_data=None, episodes_data=None):
         cursor.execute("SELECT id FROM Series WHERE name = %s", (series_name,))
         series_id = cursor.fetchone()[0]
 
-        # --- Episode ---
         cursor.execute("""
             INSERT INTO Episodes(name, series_id, season_number, episode_number, description)
             VALUES (%s, %s, %s, %s, %s)
@@ -281,7 +258,6 @@ def insert_episode_data(ep_url, series_data=None, episodes_data=None):
         """, (series_id, season_number, episode_number))
         episode_id = cursor.fetchone()[0]
 
-        # --- Skip check: all season-level languages have 2+ sources ---
         cursor.execute("""
             SELECT DISTINCT s.lang
             FROM Sources s
@@ -302,7 +278,6 @@ def insert_episode_data(ep_url, series_data=None, episodes_data=None):
             conn.commit()
             return
 
-        # --- Sources ---
         urls = scrape_episode_urls(ep_url)
         if urls:
             cursor.execute("DELETE FROM Sources WHERE episode_id = %s", (episode_id,))
@@ -317,9 +292,6 @@ def insert_episode_data(ep_url, series_data=None, episodes_data=None):
         conn.commit()
     finally:
         conn.close()
-
-
-# ─── Episode URL discovery ────────────────────────────────────────────────────
 
 def episode_exists(page, url):
     try:
@@ -364,9 +336,6 @@ def generate_episode_urls(series_slug):
 
     return valid_urls
 
-
-# ─── Run helpers ─────────────────────────────────────────────────────────────
-
 def process_episode(args):
     ep_url, series_data, episodes_data = args
     insert_episode_data(ep_url, series_data, episodes_data)
@@ -379,7 +348,6 @@ def run_for_slug(series_slug: str):
         print(f"No episodes found for '{series_slug}', skipping.")
         return
 
-    # Fetch TVMaze data once for the whole series before spawning threads
     series_name = series_slug.replace("-", " ").title()
     series_data = get_series_data(series_name, series_slug)
     episodes_data = get_tvmaze_episodes(series_data["id"]) if series_data and series_data.get("id") else {}
@@ -387,9 +355,6 @@ def run_for_slug(series_slug: str):
     args = [(ep, series_data, episodes_data) for ep in episodes]
     with ThreadPoolExecutor(max_workers=8) as executor:
         list(executor.map(process_episode, args))
-
-
-# ─── Fix helpers ─────────────────────────────────────────────────────────────
 
 def get_imdb_series(limit=None, offset=0):
     conn, cursor = get_db_connection()
@@ -459,9 +424,6 @@ def get_slugs_for_fix():
         return [row[0] for row in rows]
     finally:
         conn.close()
-
-
-# ─── Entry point ─────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     import sys
